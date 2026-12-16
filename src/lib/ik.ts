@@ -1,129 +1,322 @@
-
 import * as THREE from 'three';
-import type { DHParams } from '@/types';
-import { createDHMatrix } from './dh';
-import type { WorkspaceLimits } from '@/context/dh-params-context';
+import type {
+  BaseOrientation,
+  DHLink,
+  IKResult,
+  IKSolverType,
+  IKTarget,
+  WorkspaceLimits,
+} from '@/types/robot';
+import {
+  clamp,
+  computeForwardKinematics,
+  getJointLimits,
+  getVariableJoints,
+} from './kinematics';
 
-// This function computes the world positions of each joint based on the DH parameters.
-const getForwardKinematics = (dhParams: Omit<DHParams, "id">[], baseOrientation: {x: number, y: number, z: number}) => {
-    const joints: { position: THREE.Vector3; axis: THREE.Vector3; }[] = [];
-    const baseMatrix = new THREE.Matrix4().makeRotationFromEuler(
-        new THREE.Euler(
-            THREE.MathUtils.degToRad(baseOrientation.x - 90),
-            THREE.MathUtils.degToRad(baseOrientation.y),
-            THREE.MathUtils.degToRad(baseOrientation.z),
-            'XYZ'
-        )
-    );
+function cloneLinks(links: DHLink[]): DHLink[] {
+  return links.map((l) => ({ ...l }));
+}
 
-    let currentMatrix = baseMatrix.clone();
+/**
+ * Solves a 3x3 linear system A * x = b using Gaussian elimination with partial pivoting.
+ */
+function solve3x3(A: number[][], b: number[]): number[] | null {
+  const M = [
+    [A[0][0], A[0][1], A[0][2], b[0]],
+    [A[1][0], A[1][1], A[1][2], b[1]],
+    [A[2][0], A[2][1], A[2][2], b[2]],
+  ];
 
-    // Add base joint
-    const basePosition = new THREE.Vector3();
-    currentMatrix.decompose(basePosition, new THREE.Quaternion(), new THREE.Vector3());
-    joints.push({ position: basePosition, axis: new THREE.Vector3(0, 0, 1) }); // Base axis, won't be used but good for consistency
-
-    for (let i = 0; i < dhParams.length; i++) {
-        const p = dhParams[i];
-        const { a, alpha, d, dOffset, theta, thetaOffset } = p;
-        const totalTheta = theta + thetaOffset;
-        const totalD = d + dOffset;
-        
-        const dhMatrix = createDHMatrix(a, alpha, totalD, totalTheta);
-
-        const zAxisBefore = new THREE.Vector3();
-        currentMatrix.extractBasis(new THREE.Vector3(), new THREE.Vector3(), zAxisBefore);
-
-        currentMatrix.multiply(dhMatrix);
-        
-        const position = new THREE.Vector3();
-        currentMatrix.decompose(position, new THREE.Quaternion(), new THREE.Vector3());
-
-        joints.push({ position: position, axis: zAxisBefore.normalize() });
+  for (let col = 0; col < 3; col++) {
+    let pivotRow = col;
+    let maxVal = Math.abs(M[col][col]);
+    for (let row = col + 1; row < 3; row++) {
+      if (Math.abs(M[row][col]) > maxVal) {
+        maxVal = Math.abs(M[row][col]);
+        pivotRow = row;
+      }
+    }
+    if (maxVal < 1e-12) return null;
+    if (pivotRow !== col) {
+      const tmp = M[col];
+      M[col] = M[pivotRow];
+      M[pivotRow] = tmp;
     }
 
-    return joints;
-};
+    const pivot = M[col][col];
+    for (let j = col; j < 4; j++) M[col][j] /= pivot;
 
+    for (let row = 0; row < 3; row++) {
+      if (row === col) continue;
+      const factor = M[row][col];
+      for (let j = col; j < 4; j++) {
+        M[row][j] -= factor * M[col][j];
+      }
+    }
+  }
 
-// Solves Inverse Kinematics using the Cyclic Coordinate Descent (CCD) algorithm.
-export const solveIK = (
-    initialParams: Omit<DHParams, "id">[],
-    baseOrientation: {x: number, y: number, z: number},
-    target: THREE.Vector3,
-    workspaceLimits: WorkspaceLimits,
-    getQIndexForParam: (paramIndex: number, type: 'd' | 'theta') => number | null,
-    iterations = 30,
-    tolerance = 0.1
-): Promise<Omit<DHParams, "id">[] | null> => {
-    return new Promise((resolve) => {
-        let currentParams = JSON.parse(JSON.stringify(initialParams));
+  return [M[0][3], M[1][3], M[2][3]];
+}
 
-        const variableJointIndices = currentParams
-            .map((p: Omit<DHParams, "id">, i: number) => (!p.thetaIsFixed || p.dIsVariable) ? i : -1)
-            .filter((i: number) => i !== -1);
+/**
+ * Damped Least Squares (Levenberg-Marquardt) Inverse Kinematics solver
+ * in the robot base coordinate frame (Z-up).
+ */
+function solveDLS(
+  initialLinks: DHLink[],
+  baseOrientation: BaseOrientation,
+  targetLocal: THREE.Vector3,
+  workspaceLimits: WorkspaceLimits,
+  maxIterations: number,
+  tolerance: number,
+): IKResult {
+  const current = cloneLinks(initialLinks);
+  const vars = getVariableJoints(current);
 
-        for (let iter = 0; iter < iterations; iter++) {
-            const joints = getForwardKinematics(currentParams, baseOrientation);
-            let endEffectorPosition = joints[joints.length - 1].position;
-            
-            const distance = endEffectorPosition.distanceTo(target);
-            if (distance < tolerance) {
-                resolve(currentParams);
-                return;
-            }
+  if (vars.length === 0) {
+    const fk = computeForwardKinematics(current, baseOrientation);
+    const err = fk.endEffectorLocal.distanceTo(targetLocal);
+    return {
+      converged: err <= tolerance,
+      links: current,
+      error: err,
+      iterations: 0,
+      solver: 'dls',
+    };
+  }
 
-            // Iterate backwards from the joint before the end-effector to the base
-            for (let i = variableJointIndices.length - 1; i >= 0; i--) {
-                const paramIndex = variableJointIndices[i];
-                const jointPosition = joints[paramIndex].position;
-                const jointAxis = joints[paramIndex+1].axis; // The axis of rotation/translation is from the *previous* frame's Z
-                const param = currentParams[paramIndex];
-                
-                const toEndEffector = new THREE.Vector3().subVectors(endEffectorPosition, jointPosition);
-                const toTarget = new THREE.Vector3().subVectors(target, jointPosition);
+  let lambda = 0.15;
+  let lastError = Infinity;
+  let iter = 0;
 
-                if (param.dIsVariable) { // Prismatic joint
-                    const projection = toTarget.dot(jointAxis) - toEndEffector.dot(jointAxis);
-                    param.d += projection;
-                    
-                    const qIndex = getQIndexForParam(paramIndex, 'd');
-                    if (qIndex && workspaceLimits[qIndex]) {
-                        param.d = Math.max(workspaceLimits[qIndex].min, Math.min(workspaceLimits[qIndex].max, param.d));
-                    }
+  for (iter = 0; iter < maxIterations; iter++) {
+    const fk = computeForwardKinematics(current, baseOrientation);
+    const ee = fk.endEffectorLocal;
+    const errorVec = new THREE.Vector3().subVectors(targetLocal, ee);
+    const dist = errorVec.length();
+    lastError = dist;
 
-                } else { // Revolute joint
-                    toEndEffector.projectOnPlane(jointAxis);
-                    toTarget.projectOnPlane(jointAxis);
-                    toEndEffector.normalize();
-                    toTarget.normalize();
-                    
-                    let angle = toEndEffector.angleTo(toTarget);
-                    const cross = new THREE.Vector3().crossVectors(toEndEffector, toTarget);
-                    
-                    if (jointAxis.dot(cross) < 0) {
-                        angle = -angle;
-                    }
-                    
-                    param.theta += THREE.MathUtils.radToDeg(angle);
+    if (dist <= tolerance) {
+      return {
+        converged: true,
+        links: current,
+        error: dist,
+        iterations: iter,
+        solver: 'dls',
+      };
+    }
 
-                    const qIndex = getQIndexForParam(paramIndex, 'theta');
-                    if (qIndex && workspaceLimits[qIndex]) {
-                         param.theta = Math.max(workspaceLimits[qIndex].min, Math.min(workspaceLimits[qIndex].max, param.theta));
-                    }
-                }
-                 // Update kinematics for the next joint in the loop
-                 const updatedJoints = getForwardKinematics(currentParams, baseOrientation);
-                 endEffectorPosition = updatedJoints[updatedJoints.length - 1].position;
-            }
+    // Clamp step size for stability when target is far
+    const maxStep = 0.5;
+    const stepVec = dist > maxStep ? errorVec.clone().multiplyScalar(maxStep / dist) : errorVec;
+
+    // Build 3 x N geometric position Jacobian J
+    const n = vars.length;
+    const Jx: number[] = new Array(n);
+    const Jy: number[] = new Array(n);
+    const Jz: number[] = new Array(n);
+
+    for (let j = 0; j < n; j++) {
+      const v = vars[j];
+      const jointPos = fk.frames[v.linkIndex].localPosition;
+      const jointAxis = fk.frames[v.linkIndex + 1].jointAxisLocal;
+
+      if (v.type === 'd') {
+        // Prismatic: dp/dd = z_{i-1}
+        Jx[j] = jointAxis.x;
+        Jy[j] = jointAxis.y;
+        Jz[j] = jointAxis.z;
+      } else {
+        // Revolute: dp/dtheta(rad) = z_{i-1} x (p_ee - p_{i-1})
+        const r = new THREE.Vector3().subVectors(ee, jointPos);
+        const col = new THREE.Vector3().crossVectors(jointAxis, r);
+        Jx[j] = col.x;
+        Jy[j] = col.y;
+        Jz[j] = col.z;
+      }
+    }
+
+    // Compute A = J * J^T + lambda^2 * I (3x3)
+    const A = [
+      [0, 0, 0],
+      [0, 0, 0],
+      [0, 0, 0],
+    ];
+    const rows = [Jx, Jy, Jz];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        let sum = 0;
+        for (let k = 0; k < n; k++) {
+          sum += rows[r][k] * rows[c][k];
         }
-        
-        // After all iterations, check one last time if we're close enough
-        const finalJoints = getForwardKinematics(currentParams, baseOrientation);
-        if (finalJoints[finalJoints.length-1].position.distanceTo(target) < tolerance * 5) {
-            resolve(currentParams);
-        } else {
-            resolve(null);
-        }
-    });
-};
+        if (r === c) sum += lambda * lambda;
+        A[r][c] = sum;
+      }
+    }
+
+    const y = solve3x3(A, [stepVec.x, stepVec.y, stepVec.z]);
+    if (!y) {
+      lambda = Math.min(lambda * 2, 2.0);
+      continue;
+    }
+
+    // dq = J^T * y
+    const candidate = cloneLinks(current);
+    for (let j = 0; j < n; j++) {
+      const v = vars[j];
+      const dq = Jx[j] * y[0] + Jy[j] * y[1] + Jz[j] * y[2];
+      const limits = getJointLimits(workspaceLimits, v.qIndex, v.type);
+
+      if (v.type === 'd') {
+        candidate[v.linkIndex].d = clamp(candidate[v.linkIndex].d + dq, limits.min, limits.max);
+      } else {
+        const deltaDeg = THREE.MathUtils.radToDeg(dq);
+        const clampedDelta = clamp(deltaDeg, -25, 25);
+        candidate[v.linkIndex].theta = clamp(
+          candidate[v.linkIndex].theta + clampedDelta,
+          limits.min,
+          limits.max,
+        );
+      }
+    }
+
+    const nextFk = computeForwardKinematics(candidate, baseOrientation);
+    const nextDist = nextFk.endEffectorLocal.distanceTo(targetLocal);
+
+    if (nextDist < dist) {
+      for (let i = 0; i < current.length; i++) {
+        current[i].d = candidate[i].d;
+        current[i].theta = candidate[i].theta;
+      }
+      lastError = nextDist;
+      lambda = Math.max(lambda * 0.7, 0.01);
+    } else {
+      lambda = Math.min(lambda * 2.0, 4.0);
+    }
+  }
+
+  return {
+    converged: lastError <= tolerance * 2,
+    links: current,
+    error: lastError,
+    iterations: iter,
+    solver: 'dls',
+  };
+}
+
+/**
+ * Cyclic Coordinate Descent (CCD) Inverse Kinematics solver
+ * in the robot base coordinate frame (Z-up).
+ */
+function solveCCD(
+  initialLinks: DHLink[],
+  baseOrientation: BaseOrientation,
+  targetLocal: THREE.Vector3,
+  workspaceLimits: WorkspaceLimits,
+  maxIterations: number,
+  tolerance: number,
+): IKResult {
+  const current = cloneLinks(initialLinks);
+  const vars = getVariableJoints(current);
+
+  if (vars.length === 0) {
+    const fk = computeForwardKinematics(current, baseOrientation);
+    const err = fk.endEffectorLocal.distanceTo(targetLocal);
+    return {
+      converged: err <= tolerance,
+      links: current,
+      error: err,
+      iterations: 0,
+      solver: 'ccd',
+    };
+  }
+
+  let iter = 0;
+  let lastError = Infinity;
+
+  for (iter = 0; iter < maxIterations; iter++) {
+    const fkStart = computeForwardKinematics(current, baseOrientation);
+    lastError = fkStart.endEffectorLocal.distanceTo(targetLocal);
+    if (lastError <= tolerance) {
+      return {
+        converged: true,
+        links: current,
+        error: lastError,
+        iterations: iter,
+        solver: 'ccd',
+      };
+    }
+
+    for (let j = vars.length - 1; j >= 0; j--) {
+      const fk = computeForwardKinematics(current, baseOrientation);
+      const v = vars[j];
+      const jointPos = fk.frames[v.linkIndex].localPosition;
+      const jointAxis = fk.frames[v.linkIndex + 1].jointAxisLocal;
+      const ee = fk.endEffectorLocal;
+
+      const toEE = new THREE.Vector3().subVectors(ee, jointPos);
+      const toTarget = new THREE.Vector3().subVectors(targetLocal, jointPos);
+      const limits = getJointLimits(workspaceLimits, v.qIndex, v.type);
+
+      if (v.type === 'd') {
+        const projection = toTarget.dot(jointAxis) - toEE.dot(jointAxis);
+        current[v.linkIndex].d = clamp(
+          current[v.linkIndex].d + projection,
+          limits.min,
+          limits.max,
+        );
+      } else {
+        const pEE = toEE.clone().projectOnPlane(jointAxis);
+        const pTarget = toTarget.clone().projectOnPlane(jointAxis);
+        if (pEE.lengthSq() < 1e-10 || pTarget.lengthSq() < 1e-10) continue;
+
+        pEE.normalize();
+        pTarget.normalize();
+
+        let angle = pEE.angleTo(pTarget);
+        const cross = new THREE.Vector3().crossVectors(pEE, pTarget);
+        if (jointAxis.dot(cross) < 0) angle = -angle;
+
+        current[v.linkIndex].theta = clamp(
+          current[v.linkIndex].theta + THREE.MathUtils.radToDeg(angle),
+          limits.min,
+          limits.max,
+        );
+      }
+    }
+  }
+
+  const finalFk = computeForwardKinematics(current, baseOrientation);
+  lastError = finalFk.endEffectorLocal.distanceTo(targetLocal);
+
+  return {
+    converged: lastError <= tolerance * 2,
+    links: current,
+    error: lastError,
+    iterations: iter,
+    solver: 'ccd',
+  };
+}
+
+export function solveIK(
+  links: DHLink[],
+  baseOrientation: BaseOrientation,
+  target: IKTarget,
+  workspaceLimits: WorkspaceLimits,
+  options: {
+    solver?: IKSolverType;
+    iterations?: number;
+    tolerance?: number;
+  } = {},
+): IKResult {
+  const solver = options.solver ?? 'dls';
+  const iterations = options.iterations ?? (solver === 'dls' ? 120 : 60);
+  const tolerance = options.tolerance ?? 0.01;
+  const targetVec = new THREE.Vector3(target.x, target.y, target.z);
+
+  if (solver === 'ccd') {
+    return solveCCD(links, baseOrientation, targetVec, workspaceLimits, iterations, tolerance);
+  }
+  return solveDLS(links, baseOrientation, targetVec, workspaceLimits, iterations, tolerance);
+}
