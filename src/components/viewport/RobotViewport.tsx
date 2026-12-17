@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useActiveProject, useRobotStore } from '@/store/robot-store';
@@ -7,7 +7,31 @@ import {
   createBaseWorldMatrix,
   createDHMatrix,
 } from '@/lib/kinematics';
+import { ViewportFallback2D } from './ViewportFallback2D';
 import type { CameraPreset } from '@/types/robot';
+
+/**
+ * Attempts to construct a Three.js WebGLRenderer, falling back to software-friendly
+ * parameters before returning null when WebGL is unavailable in the browser.
+ */
+export function createSafeWebGLRenderer(
+  factory: (opts: THREE.WebGLRendererParameters) => THREE.WebGLRenderer = (opts) =>
+    new THREE.WebGLRenderer(opts),
+): THREE.WebGLRenderer | null {
+  const attempts: THREE.WebGLRendererParameters[] = [
+    { antialias: true, powerPreference: 'high-performance' },
+    { antialias: false, powerPreference: 'default', failIfMajorPerformanceCaveat: false },
+  ];
+
+  for (const opts of attempts) {
+    try {
+      return factory(opts);
+    } catch {
+      // Try next fallback configuration
+    }
+  }
+  return null;
+}
 
 function createTextSprite(
   text: string,
@@ -180,6 +204,7 @@ const CAMERA_PRESETS: Record<CameraPreset, { pos: [number, number, number]; targ
 
 export function RobotViewport() {
   const mountRef = useRef<HTMLDivElement>(null);
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
 
   const project = useActiveProject();
   const theme = useRobotStore((s) => s.theme);
@@ -223,10 +248,22 @@ export function RobotViewport() {
     camera.position.set(4.2, 3.2, 4.4);
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      powerPreference: 'high-performance',
-    });
+    const renderer = createSafeWebGLRenderer();
+    if (!renderer) {
+      setWebglUnavailable(true);
+      return;
+    }
+
+    const onContextLost = (event: Event) => {
+      event.preventDefault();
+      setWebglUnavailable(true);
+    };
+    const onContextRestored = () => {
+      setWebglUnavailable(false);
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
+
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(Math.max(container.clientWidth, 1), Math.max(container.clientHeight, 1), false);
     renderer.domElement.style.width = '100%';
@@ -381,6 +418,8 @@ export function RobotViewport() {
 
     return () => {
       cancelAnimationFrame(rafId);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       controls.dispose();
       disposeObjectTree(scene);
       renderer.dispose();
@@ -735,6 +774,10 @@ export function RobotViewport() {
     geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     line.geometry = geom;
   }, [showTrajectory, trajectoryPoints]);
+
+  if (webglUnavailable) {
+    return <ViewportFallback2D />;
+  }
 
   return <div ref={mountRef} className="w-full h-full select-none touch-none" />;
 }

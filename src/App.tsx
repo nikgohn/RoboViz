@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { TopBar } from '@/components/layout/TopBar';
 import { RobotViewport } from '@/components/viewport/RobotViewport';
+import { ViewportErrorBoundary } from '@/components/viewport/ViewportErrorBoundary';
 import { ViewportHUD } from '@/components/viewport/ViewportHUD';
 import { EditorPanel } from '@/components/panels/EditorPanel';
 import { KinematicsPanel } from '@/components/panels/KinematicsPanel';
@@ -90,7 +91,9 @@ export function App() {
               : 'hidden'
           } ${isWidePanel ? 'xl:block xl:flex-1 xl:h-auto' : 'md:block md:flex-1 md:h-auto'}`}
         >
-          <RobotViewport />
+          <ViewportErrorBoundary>
+            <RobotViewport />
+          </ViewportErrorBoundary>
           <ViewportHUD />
 
           {/* Mobile 3D size toggle (bottom-right of 3D pane) */}

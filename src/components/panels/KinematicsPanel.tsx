@@ -5,7 +5,9 @@ import { translate } from '@/lib/i18n';
 import {
   computeForwardKinematics,
   getJointLimits,
+  getQIndexForLink,
   getVariableJoints,
+  interpolateJointAngle,
 } from '@/lib/kinematics';
 import { solveIK } from '@/lib/ik';
 import type { DHLink, IKResult, IKSolverType, KinematicsSubTab } from '@/types/robot';
@@ -47,15 +49,22 @@ export function KinematicsPanel() {
     if (animRef.current) cancelAnimationFrame(animRef.current);
     const start = performance.now();
     const duration = 360;
+    const limitsSnapshot = project.workspaceLimits;
 
     const step = (now: number) => {
       const t = Math.min((now - start) / duration, 1);
       const ease = 1 - Math.pow(1 - t, 3);
-      const interpolated = from.map((src, i) => ({
-        ...src,
-        theta: src.theta + (to[i].theta - src.theta) * ease,
-        d: src.d + (to[i].d - src.d) * ease,
-      }));
+      const interpolated = from.map((src, i) => {
+        const thetaQ = getQIndexForLink(from, i, 'theta');
+        const thetaLimits = getJointLimits(limitsSnapshot, thetaQ, 'theta');
+        return {
+          ...src,
+          theta: src.thetaIsFixed
+            ? src.theta
+            : interpolateJointAngle(src.theta, to[i].theta, ease, thetaLimits),
+          d: src.d + (to[i].d - src.d) * ease,
+        };
+      });
       setLinks(interpolated);
       if (t < 1) {
         animRef.current = requestAnimationFrame(step);

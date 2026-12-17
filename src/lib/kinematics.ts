@@ -179,6 +179,75 @@ export function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+export function isFullTurnLimit(limits: JointLimit): boolean {
+  return limits.max - limits.min >= 360 - 1e-6;
+}
+
+/**
+ * Applies revolute joint limits.
+ * - For full-turn joints (span >= 360°), wraps modulo 360° into [min, max]
+ *   so IK solvers do not stall at an artificial ±180° seam.
+ * - For joints with mechanical stops (span < 360°), clamps strictly to [min, max].
+ */
+export function applyRevoluteLimit(angleDeg: number, limits: JointLimit): number {
+  if (isFullTurnLimit(limits)) {
+    let wrapped = angleDeg;
+    while (wrapped > limits.max) wrapped -= 360;
+    while (wrapped < limits.min) wrapped += 360;
+    return clamp(wrapped, limits.min, limits.max);
+  }
+  return clamp(angleDeg, limits.min, limits.max);
+}
+
+/**
+ * Interpolates a revolute joint angle for trajectory animation:
+ * - For full-turn joints (span >= 360°), takes the shortest arc across the seam.
+ * - For joints with mechanical stops (span < 360°), interpolates linearly inside
+ *   [min, max] so the trajectory never passes through a mechanical hard stop.
+ */
+export function interpolateJointAngle(
+  fromDeg: number,
+  toDeg: number,
+  t: number,
+  limits: JointLimit,
+): number {
+  if (isFullTurnLimit(limits)) {
+    const rawDelta = ((((toDeg - fromDeg + 180) % 360) + 360) % 360) - 180;
+    return applyRevoluteLimit(fromDeg + rawDelta * t, limits);
+  }
+  return clamp(fromDeg + (toDeg - fromDeg) * t, limits.min, limits.max);
+}
+
+/**
+ * Remaps 1-based qIndex workspace limits from `prevLinks` to `nextLinks`
+ * by matching each variable coordinate on (link.id, variableType).
+ */
+export function remapWorkspaceLimits(
+  prevLinks: DHLink[],
+  nextLinks: DHLink[],
+  prevLimits: WorkspaceLimits,
+): WorkspaceLimits {
+  const byKey = new Map<string, JointLimit>();
+  for (const v of getVariableJoints(prevLinks)) {
+    const limit = prevLimits[v.qIndex];
+    if (limit) {
+      const link = prevLinks[v.linkIndex];
+      byKey.set(`${link.id}:${v.type}`, { ...limit });
+    }
+  }
+
+  const nextLimits: WorkspaceLimits = {};
+  for (const v of getVariableJoints(nextLinks)) {
+    const link = nextLinks[v.linkIndex];
+    const limit = byKey.get(`${link.id}:${v.type}`);
+    if (limit) {
+      nextLimits[v.qIndex] = limit;
+    }
+  }
+
+  return nextLimits;
+}
+
 export function matrixToRows(m: THREE.Matrix4): number[][] {
   const e = m.elements; // column-major
   return [

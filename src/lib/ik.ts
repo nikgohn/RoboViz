@@ -8,11 +8,14 @@ import type {
   WorkspaceLimits,
 } from '@/types/robot';
 import {
+  applyRevoluteLimit,
   clamp,
   computeForwardKinematics,
   getJointLimits,
   getVariableJoints,
 } from './kinematics';
+
+const TOLERANCE_EPS = 1e-12;
 
 function cloneLinks(links: DHLink[]): DHLink[] {
   return links.map((l) => ({ ...l }));
@@ -78,7 +81,7 @@ function solveDLS(
     const fk = computeForwardKinematics(current, baseOrientation);
     const err = fk.endEffectorLocal.distanceTo(targetLocal);
     return {
-      converged: err <= tolerance,
+      converged: err <= tolerance + TOLERANCE_EPS,
       links: current,
       error: err,
       iterations: 0,
@@ -97,7 +100,7 @@ function solveDLS(
     const dist = errorVec.length();
     lastError = dist;
 
-    if (dist <= tolerance) {
+    if (dist <= tolerance + TOLERANCE_EPS) {
       return {
         converged: true,
         links: current,
@@ -173,10 +176,9 @@ function solveDLS(
       } else {
         const deltaDeg = THREE.MathUtils.radToDeg(dq);
         const clampedDelta = clamp(deltaDeg, -25, 25);
-        candidate[v.linkIndex].theta = clamp(
+        candidate[v.linkIndex].theta = applyRevoluteLimit(
           candidate[v.linkIndex].theta + clampedDelta,
-          limits.min,
-          limits.max,
+          limits,
         );
       }
     }
@@ -197,7 +199,7 @@ function solveDLS(
   }
 
   return {
-    converged: lastError <= tolerance * 2,
+    converged: lastError <= tolerance + TOLERANCE_EPS,
     links: current,
     error: lastError,
     iterations: iter,
@@ -224,7 +226,7 @@ function solveCCD(
     const fk = computeForwardKinematics(current, baseOrientation);
     const err = fk.endEffectorLocal.distanceTo(targetLocal);
     return {
-      converged: err <= tolerance,
+      converged: err <= tolerance + TOLERANCE_EPS,
       links: current,
       error: err,
       iterations: 0,
@@ -238,7 +240,7 @@ function solveCCD(
   for (iter = 0; iter < maxIterations; iter++) {
     const fkStart = computeForwardKinematics(current, baseOrientation);
     lastError = fkStart.endEffectorLocal.distanceTo(targetLocal);
-    if (lastError <= tolerance) {
+    if (lastError <= tolerance + TOLERANCE_EPS) {
       return {
         converged: true,
         links: current,
@@ -278,10 +280,9 @@ function solveCCD(
         const cross = new THREE.Vector3().crossVectors(pEE, pTarget);
         if (jointAxis.dot(cross) < 0) angle = -angle;
 
-        current[v.linkIndex].theta = clamp(
+        current[v.linkIndex].theta = applyRevoluteLimit(
           current[v.linkIndex].theta + THREE.MathUtils.radToDeg(angle),
-          limits.min,
-          limits.max,
+          limits,
         );
       }
     }
@@ -291,7 +292,7 @@ function solveCCD(
   lastError = finalFk.endEffectorLocal.distanceTo(targetLocal);
 
   return {
-    converged: lastError <= tolerance * 2,
+    converged: lastError <= tolerance + TOLERANCE_EPS,
     links: current,
     error: lastError,
     iterations: iter,

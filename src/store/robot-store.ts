@@ -13,6 +13,7 @@ import type {
   WorkspaceLimits,
 } from '@/types/robot';
 import { createId } from '@/lib/io';
+import { remapWorkspaceLimits } from '@/lib/kinematics';
 
 const PROJECTS_STORAGE_KEY = 'roboviz-projects-v2';
 const ACTIVE_PROJECT_KEY = 'roboviz-active-project-v2';
@@ -374,19 +375,33 @@ export const useRobotStore = create<RobotStoreState>((set) => ({
         const nextLinks = [...p.links];
         if (!nextLinks[index]) return p;
         nextLinks[index] = { ...nextLinks[index], ...patch };
-        return { ...p, links: nextLinks };
+        return {
+          ...p,
+          links: nextLinks,
+          workspaceLimits: remapWorkspaceLimits(p.links, nextLinks, p.workspaceLimits),
+        };
       }),
     ),
 
   setLinks: (links) =>
-    set((state) => updateActiveProject(state, (p) => ({ ...p, links }))),
-
-  removeLink: (index) =>
     set((state) =>
       updateActiveProject(state, (p) => ({
         ...p,
-        links: p.links.filter((_, i) => i !== index),
+        links,
+        workspaceLimits: remapWorkspaceLimits(p.links, links, p.workspaceLimits),
       })),
+    ),
+
+  removeLink: (index) =>
+    set((state) =>
+      updateActiveProject(state, (p) => {
+        const nextLinks = p.links.filter((_, i) => i !== index);
+        return {
+          ...p,
+          links: nextLinks,
+          workspaceLimits: remapWorkspaceLimits(p.links, nextLinks, p.workspaceLimits),
+        };
+      }),
     ),
 
   moveLink: (fromIndex, toIndex) =>
@@ -403,7 +418,11 @@ export const useRobotStore = create<RobotStoreState>((set) => ({
         const next = [...p.links];
         const [moved] = next.splice(fromIndex, 1);
         next.splice(toIndex, 0, moved);
-        return { ...p, links: next };
+        return {
+          ...p,
+          links: next,
+          workspaceLimits: remapWorkspaceLimits(p.links, next, p.workspaceLimits),
+        };
       }),
     ),
 
