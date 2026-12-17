@@ -54,6 +54,10 @@ const en = {
   hudLinks: 'Links',
   webglUnavailableTitle: '2D CAD Fallback (WebGL unavailable)',
   webglUnavailableDesc: 'Hardware/software WebGL context could not be created in this browser. All kinematics, IK, analysis, and MATLAB tools remain fully functional.',
+  viewFrontXZ: 'Front (X–Z)',
+  viewTopXY: 'Top (X–Y)',
+  viewSideYZ: 'Side (Y–Z)',
+  viewAllThree: '3 Views',
 
   // Kinematics Panel
   forwardKinematics: 'Forward',
@@ -195,6 +199,10 @@ const ru: Record<TranslationKey, string> = {
   hudLinks: 'Звенья',
   webglUnavailableTitle: '2D CAD режим (WebGL недоступен)',
   webglUnavailableDesc: 'Браузер не смог создать WebGL-контекст. Все инструменты редактора, кинематики, IK, анализа и MATLAB полностью работают.',
+  viewFrontXZ: 'Спереди (X–Z)',
+  viewTopXY: 'Сверху (X–Y)',
+  viewSideYZ: 'Сбоку (Y–Z)',
+  viewAllThree: '3 вида',
 
   // Kinematics Panel
   forwardKinematics: 'Прямая',
